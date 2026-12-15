@@ -1,0 +1,143 @@
+def repoName = params.MS_REPO?.trim() ?: error('parametro MS_REPO obligatorio')
+def buildBranch
+def branchType
+def valuesFile
+def appGit
+def name
+def version
+def verFmt
+
+pipeline {
+    agent any
+    environment {
+        // REPO_NAME = 'ms-users'
+        REPO_NAME = "${repoName}"
+
+        REPO_URL  = "https://github.com/Jhae/${REPO_NAME}"
+        BRANCH_FEATURE = 'feature'
+        BRANCH_DEVELOP = 'develop'
+    }
+
+    stages {
+        stage('Git Pull') {
+            steps {
+                echo 'Bajando cambios'
+                script {
+
+                    buildBranch = env.GIT_REF
+
+                    switch (buildBranch) {
+                        case ~/^feature[-\/].+/:
+                            valuesFile = 'values-feat.yaml'
+                            branchType = env.BRANCH_FEATURE
+                            break
+                        case 'develop':
+                            valuesFile = 'values-dev.yaml'
+                            branchType = env.BRANCH_DEVELOP
+                            break
+                        default:
+                            currentBuild.result = 'ABORTED'
+                            error("Pipeline detenido: rama '${buildBranch}' no permitida")
+                    }
+
+                    appGit = git branch: buildBranch, url: env.REPO_URL
+
+                    echo 'Extrayendo valores de application.yml'
+                    def appYmlFile = 'src/main/resources/application.yml'
+                    def appYml = readYaml file: appYmlFile
+
+                    name    = "${appYml.quarkus.application.name}"
+                    version = "${appYml.quarkus.application.version}"
+                    verFmt  = version.replace('.', '-')
+
+                    echo "name: ${name}, version: ${version}, verFmt: ${verFmt}"
+                }
+            }
+        }
+
+        stage('Compile with Maven') {
+            when {
+                expression { return branchType == env.BRANCH_FEATURE }
+            }
+            steps {
+                echo 'Se inicia compilación:'
+                sh 'java -version'
+                configFileProvider([configFile(fileId: 'artifactory-config', variable: 'MAVEN_SETTINGS')]) {
+                    sh 'chmod +x mvnw'
+                    sh './mvnw clean package -DskipTests -U -s $MAVEN_SETTINGS'
+                }
+            }
+        }
+        stage('Test') {
+            when {
+                expression { return branchType == env.BRANCH_FEATURE }
+            }
+            steps {
+                echo 'Testing..'
+                sh './mvnw test'
+            }
+        }
+
+        stage('Build Container Image') {
+            when {
+                expression { return branchType == env.BRANCH_FEATURE }
+            }
+            steps {
+                echo 'Se inicia dockerización'
+                sh "docker build -t jharev/${env.REPO_NAME}:${version} -f ./src/main/docker/Dockerfile.jvm ."
+            }
+        }
+        stage('Push to Registry') {
+            when {
+                expression { return branchType == env.BRANCH_FEATURE }
+            }
+            steps{
+            withCredentials([usernamePassword(
+                    credentialsId: 'creds-dhub',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_TOKEN')]) {
+                    sh """
+                        echo "\$DOCKER_TOKEN"| docker login -u "\$DOCKER_USER" --password-stdin
+                        docker push jharev/${env.REPO_NAME}:${version}
+                    """
+                }
+            }
+        }
+        stage('Prepare Helm Chart to Deploy') {
+            steps {
+                echo 'Preparando deploy'
+                dir('../helm') {
+                    deleteDir()
+                    git branch: 'master', url: 'https://github.com/Jhae/helm-k8s-installer.git'
+                }
+                sh """
+                        sed -i 's|name:.*|name: "${name}"|g' ./${valuesFile}
+                        sed -i 's|verFmt:.*|verFmt: "${verFmt}"|g' ./${valuesFile}
+                        sed -i 's|  tag:.*|  tag: "${version}"|g' ./${valuesFile}
+                    """
+            }
+        }
+
+        stage('Deploy Kubernetes') {
+            steps {
+                echo 'Deploying....'
+                withKubeConfig([credentialsId: 'config-local']) {
+                    sh """
+                        helm upgrade --install ${name}-${verFmt} ../helm/ -f ./${valuesFile}
+                    """
+                }
+            }
+        }
+    }
+    post {
+        always {
+            sh 'docker logout'
+            script {
+                if(version){
+                    sh "docker rmi jharev/${env.REPO_NAME}:${version} || true"
+                }
+            }
+            sh "docker image prune -f "
+        }
+    }
+}
