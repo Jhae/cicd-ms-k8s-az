@@ -42,13 +42,14 @@ pipeline {
 
                     appGit = git branch: buildBranch, url: env.REPO_URL
 
+                    // def appYml = readYaml file: appYmlFile
+                    // name    = "${appYml.quarkus.application.name}"
                     echo 'Extrayendo valores de application.yml'
-                    def appYmlFile = 'src/main/resources/application.yml'
-                    def appYml = readYaml file: appYmlFile
-
-                    name    = "${appYml.quarkus.application.name}"
-                    version = "${appYml.quarkus.application.version}"
-                    verFmt  = version.replace('.', '-')
+                    def pomFile = 'pom.xml'
+                    def pom = readMavenPom file: pomFile
+                    name    = pom.artifactId
+                    version = pom.version
+                    verFmt  = version.replace('.', '-').replace('-SNAPSHOT', '')
 
                     echo "name: ${name}, version: ${version}, verFmt: ${verFmt}"
                 }
