@@ -122,10 +122,27 @@ pipeline {
         stage('Deploy Kubernetes') {
             steps {
                 echo 'Deploying....'
-                withKubeConfig([credentialsId: 'config-local']) {
-                    sh """
-                        helm upgrade --install ${name}-${verFmt} ../helm/ -f ./${valuesFile}
-                    """
+                script {
+                    def credentials
+                    switch(branchType) {
+                        case env.BRANCH_FEATURE:
+                            credentials = 'config-local'
+                            echo 'deploy a Docker-Desktop'
+                            break
+                        case env.BRANCH_DEVELOP:
+                            credentials = 'config-aks'
+                            echo 'deploy a Azure Kuberenetes Services (AKS)'
+                            break
+                        default:
+                            currentBuild.result = 'ABORTED'
+                            error('parametro MS_REPO obligatorio')
+                    }
+                    withKubeConfig([credentialsId: credentials]) {
+                            // kubectl get pods -A
+                        sh """
+                            helm upgrade --install ${name}-${verFmt} ../helm/ -f ./${valuesFile}
+                        """
+                    }
                 }
             }
         }
